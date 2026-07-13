@@ -95,6 +95,12 @@ def mock_true():
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+    # vLLM's native layerwise reload copies post-processed weights back into the
+    # original runtime Parameters, preserving the storage captured by ACLGraph.
+    # The capability lets an online-update orchestrator select that lifecycle
+    # and canonicalize wake-up's direct-loading views before taking its snapshot.
+    requires_native_layerwise_reload = True
+
     def __init__(self, moe: FusedMoEConfig = None, tid2eid=None):
         super().__init__(moe=moe)
         self.dynamic_eplb = get_ascend_config().eplb_config.dynamic_eplb
@@ -109,21 +115,102 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # Do not let upstream modular-kernel initialization replace it.
         return None
 
+    @staticmethod
+    def make_weight_loading_view(param: torch.nn.Parameter) -> torch.nn.Parameter:
+        """Create the legacy checkpoint-layout view used by direct loaders.
+
+        ``NPUWorker.wake_up`` has historically exposed FusedMoE runtime weights
+        as ``transpose(1, 2)`` views before a direct ``model.load_weights`` call.
+        Keep that public behavior, but preserve vLLM's Parameter metadata and
+        tag the view so a caller which explicitly chooses native layerwise
+        reload can restore the canonical runtime view before it is snapshotted.
+
+        The tag is stored on this Parameter instance rather than in module-level
+        state.  It therefore follows the temporary view, does not retain an old
+        Parameter across sleep, and cannot affect a model which did not pass
+        through the legacy wake-up path.
+        """
+        loading_param = torch.nn.Parameter(param.transpose(1, 2), requires_grad=False)
+        loading_param.__dict__.update(param.__dict__)
+        loading_param._ascend_moe_checkpoint_layout_view = True
+        return loading_param
+
+    @staticmethod
+    def _make_runtime_parameter(source: torch.nn.Parameter, data: torch.Tensor) -> torch.nn.Parameter:
+        """Wrap processed data without dropping loader/sharding metadata."""
+        runtime_param = torch.nn.Parameter(data, requires_grad=False)
+        runtime_param.__dict__.update(source.__dict__)
+        runtime_param.__dict__.pop("_ascend_moe_checkpoint_layout_view", None)
+        return runtime_param
+
+    def prepare_for_native_layerwise_reload(self, layer: torch.nn.Module) -> bool:
+        """Undo only the legacy wake-up views before native reload snapshots.
+
+        In either graph or eager mode, a target model which passed through
+        ``NPUWorker.wake_up`` holds checkpoint-layout transpose views, while an
+        MTP drafter still holds canonical runtime-layout Parameters. vLLM's
+        native reload must snapshot the latter shape/stride as its copy-back
+        target.
+
+        A second transpose is an exact, zero-copy inverse of the wake-up view;
+        no checkpoint shape, padding rule, model name, or NPU physical-format
+        rule is reconstructed here. An untouched drafter (or a model reloaded
+        without sleep/wake) has no tag and is deliberately left unchanged.
+        """
+        if self.dynamic_eplb and (hasattr(layer, "w13_weight_list") or hasattr(layer, "w2_weight_list")):
+            raise RuntimeError(
+                "Native layerwise reload cannot prepare unquantized FusedMoE after dynamic EPLB "
+                "has split runtime weights into per-expert tensor lists. Recreate the model first."
+            )
+
+        weights = (layer.w13_weight, layer.w2_weight)
+        loading_view_flags = tuple(
+            getattr(weight, "_ascend_moe_checkpoint_layout_view", False) is True for weight in weights
+        )
+        if not any(loading_view_flags):
+            return False
+        if not all(loading_view_flags):
+            raise RuntimeError(
+                "Cannot prepare Ascend FusedMoE for native layerwise reload because w13_weight and "
+                "w2_weight are in mixed runtime/checkpoint-layout states."
+            )
+
+        for name in ("w13_weight", "w2_weight"):
+            loading_param = getattr(layer, name)
+            runtime_param = self._make_runtime_parameter(loading_param, loading_param.transpose(1, 2))
+            if runtime_param.untyped_storage().data_ptr() != loading_param.untyped_storage().data_ptr():
+                raise RuntimeError(
+                    f"Preparing {name} for native layerwise reload unexpectedly allocated different storage."
+                )
+            setattr(layer, name, runtime_param)
+        return True
+
     def process_weights_after_loading(self, layer):
+        if self.dynamic_eplb and (hasattr(layer, "w13_weight_list") or hasattr(layer, "w2_weight_list")):
+            raise RuntimeError(
+                "Online layerwise reload is not supported for unquantized FusedMoE after dynamic EPLB "
+                "has split runtime weights into per-expert tensor lists. Recreate the model for this update mode."
+            )
+
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
 
         if not vllm_version_is("0.23.0"):
+            checkpoint_w13 = layer.w13_weight
+            checkpoint_w2 = layer.w2_weight
             w13_data = self._maybe_pad_weight(layer.w13_weight.data).transpose(1, 2)
-            layer.w13_weight = torch.nn.Parameter(w13_data, requires_grad=False)
-
             w2_data = self._maybe_pad_weight(layer.w2_weight.data).transpose(1, 2)
-            layer.w2_weight = torch.nn.Parameter(w2_data, requires_grad=False)
         else:
+            checkpoint_w13 = layer.w13_weight
+            checkpoint_w2 = layer.w2_weight
             w13_data = self._maybe_pad_weight(layer.w13_weight.data).transpose(1, 2).contiguous()
-            layer.w13_weight = torch.nn.Parameter(w13_data, requires_grad=False)
-
             w2_data = self._maybe_pad_weight(layer.w2_weight.data).transpose(1, 2).contiguous()
-            layer.w2_weight = torch.nn.Parameter(w2_data, requires_grad=False)
+
+        # Preserve the loader and sharding metadata installed by vLLM.  This is
+        # required by the legacy direct path as well as by a later native reload
+        # canonicalization; a fresh Parameter would otherwise lose attributes
+        # such as ``weight_loader``.
+        layer.w13_weight = self._make_runtime_parameter(checkpoint_w13, w13_data)
+        layer.w2_weight = self._make_runtime_parameter(checkpoint_w2, w2_data)
 
         # TODO: Current dispatch_ffn_combine fusion operator ONLY supports NZ format.
         # Therefore, we must cast weights to NZ when fusion is enabled.

@@ -151,6 +151,12 @@ class NPUWorker(WorkerBase):
         self.weight_transfer_engine = None
         self._weight_update_active = False
         self._is_checkpoint_format = True
+        # A failed native start can leave some layers rebound to runtime views
+        # while others are already on meta/checkpoint parameters.  Such a
+        # worker has no safe rollback path and must never accept another update.
+        # Keep the failure on the worker instance (rather than module-global
+        # state) so it follows the exact model whose lifecycle was interrupted.
+        self._weight_update_failure: str | None = None
 
         # FixMe: this is a patch to fix the issue cause by https://github.com/vllm-project/vllm/commit/de94289a98d7ec52a5ef02719e01a1db8b505170
         from vllm.model_executor.layers.linear import WEIGHT_LOADER_V2_SUPPORTED
@@ -253,19 +259,28 @@ class NPUWorker(WorkerBase):
         model = self.model_runner.model
         if self.vllm_config.quant_config is None and (tags is None or "weights" in tags):
             for name, param in model.named_parameters():
-                if "w2_weight" in name and param.shape[2] == hidden_size:
-                    parts = name.split(".")
-                    param_name = parts[-1]
-                    parent_module = model.get_submodule(".".join(parts[:-1]))
+                is_legacy_w2 = "w2_weight" in name and param.shape[2] == hidden_size
+                is_legacy_w13 = "w13_weight" in name and param.shape[1] == hidden_size
+                if not (is_legacy_w2 or is_legacy_w13):
+                    continue
 
+                parts = name.split(".")
+                param_name = parts[-1]
+                parent_module = model.get_submodule(".".join(parts[:-1]))
+                quant_method = getattr(parent_module, "quant_method", None)
+                # Let an opt-in backend create the same legacy loading view while
+                # retaining any metadata it will need if a higher-level caller
+                # explicitly chooses native reload afterwards.  Backends without
+                # the hook keep the exact historical transpose behavior below.
+                make_loading_view = getattr(quant_method, "make_weight_loading_view", None)
+                if callable(make_loading_view):
+                    setattr(parent_module, param_name, make_loading_view(param))
+                    continue
+                if is_legacy_w2:
                     w2_data = param.transpose(1, 2)
                     w2_data = torch.nn.Parameter(w2_data, requires_grad=False)
                     setattr(parent_module, param_name, w2_data)
-                elif "w13_weight" in name and param.shape[1] == hidden_size:
-                    parts = name.split(".")
-                    param_name = parts[-1]
-                    parent_module = model.get_submodule(".".join(parts[:-1]))
-
+                else:
                     w13_data = param.transpose(1, 2)
                     w13_data = torch.nn.Parameter(w13_data, requires_grad=False)
                     setattr(parent_module, param_name, w13_data)
@@ -301,9 +316,54 @@ class NPUWorker(WorkerBase):
                 "VLLM_ASCEND_ENABLE_NZ=0."
             )
 
+    def _check_weight_update_usable(self) -> None:
+        """Reject reuse after a partially started native weight update."""
+        failure = getattr(self, "_weight_update_failure", None)
+        if failure is not None:
+            raise RuntimeError(
+                "This worker cannot perform another weight-update operation because "
+                f"a previous native start may have partially mutated the model: {failure}. "
+                "Recreate the worker first."
+            )
+
+    def prepare_model_for_native_layerwise_reload(self, model: nn.Module) -> int:
+        """Canonicalize backend runtime views before vLLM snapshots them.
+
+        ``wake_up`` intentionally preserves its existing direct-load contract:
+        unquantized FusedMoE weights are exposed as checkpoint-layout transpose
+        views in both eager and graph modes.  A caller which explicitly chooses
+        vLLM's native layerwise reload must first ask each opted-in quant method
+        to recover the canonical runtime view.  The backend owns that layout
+        operation; this worker only dispatches the lifecycle hook.
+
+        The caller supplies the exact model being updated.  In particular, this
+        method never discovers or mutates a speculative drafter implicitly.
+        """
+        prepared_layers = 0
+        seen_module_ids = set()
+        for layer in model.modules():
+            if id(layer) in seen_module_ids:
+                continue
+            seen_module_ids.add(id(layer))
+
+            quant_method = getattr(layer, "quant_method", None)
+            if getattr(quant_method, "requires_native_layerwise_reload", False) is not True:
+                continue
+
+            prepare = getattr(quant_method, "prepare_for_native_layerwise_reload", None)
+            if not callable(prepare):
+                raise RuntimeError(
+                    "A quantization method requires native layerwise reload but does not provide "
+                    "prepare_for_native_layerwise_reload(). Use matching vLLM and vLLM-Ascend versions."
+                )
+            if prepare(layer) is True:
+                prepared_layers += 1
+        return prepared_layers
+
     def start_weight_update(self, is_checkpoint_format: bool = True) -> None:
         """Begin a new weight update; prepares the model for layerwise reload."""
         self._check_weight_transfer_engine()
+        self._check_weight_update_usable()
 
         if self._weight_update_active:
             raise RuntimeError(
@@ -316,8 +376,17 @@ class NPUWorker(WorkerBase):
             from vllm.model_executor.model_loader.reload import initialize_layerwise_reload
 
             model = self.model_runner.model
-            with torch.device(self.device):
-                initialize_layerwise_reload(model)
+            try:
+                with torch.device(self.device):
+                    # Either call can mutate a prefix of the module tree before
+                    # raising.  There is no general inverse for backend layout
+                    # preparation or vLLM's meta restoration, so fail closed
+                    # instead of allowing a retry on mixed model state.
+                    self.prepare_model_for_native_layerwise_reload(model)
+                    initialize_layerwise_reload(model)
+            except Exception as error:
+                self._weight_update_failure = f"{type(error).__name__}: {error}"
+                raise
 
         self._is_checkpoint_format = is_checkpoint_format
         self._weight_update_active = True
@@ -325,6 +394,7 @@ class NPUWorker(WorkerBase):
     def update_weights(self, update_info: dict) -> None:
         """Receive a chunk of weights from the trainer and load them in place."""
         self._check_weight_transfer_engine()
+        self._check_weight_update_usable()
         assert self.weight_transfer_engine is not None
 
         typed_update_info = self.weight_transfer_engine.parse_update_info(update_info)
@@ -360,6 +430,7 @@ class NPUWorker(WorkerBase):
     def finish_weight_update(self) -> None:
         """Finish the current weight update; runs layerwise postprocessing."""
         self._check_weight_transfer_engine()
+        self._check_weight_update_usable()
 
         if not self._weight_update_active:
             raise RuntimeError("start_weight_update must be called before finish_weight_update.")

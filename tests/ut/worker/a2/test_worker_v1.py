@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import torch
-from vllm.config import CacheConfig, ModelConfig, ParallelConfig, ProfilerConfig, VllmConfig
+from vllm.config import CacheConfig, CUDAGraphMode, ModelConfig, ParallelConfig, ProfilerConfig, VllmConfig
 
 from tests.ut.base import TestBase
 
@@ -248,6 +248,95 @@ class TestNPUWorker(TestBase):
 
             mock_allocator.wake_up.assert_called_once_with(tags=["test_tag"])
             worker.sleep_wakeup_manager.wakeup.assert_called_once_with(["test_tag"])
+
+    @patch("vllm_ascend.worker.worker.CaMemAllocator")
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_wake_up_keeps_direct_loading_layout_and_uses_backend_view_hook(
+        self, mock_get_config, mock_allocator_class
+    ):
+        """Graph and eager wake-up retain the existing direct-load contract.
+
+        The backend hook creates the same zero-copy transpose view as the
+        historical worker code, but can attach the metadata needed by an
+        explicit native-reload caller. Merely enabling graph execution must not
+        silently change ``wake_up -> direct model.load_weights`` semantics.
+        """
+        from vllm_ascend.worker.worker import NPUWorker
+
+        class GraphStableMethod:
+            requires_native_layerwise_reload = True
+
+            def __init__(self):
+                self.loading_view_calls = 0
+
+            def make_weight_loading_view(self, param):
+                self.loading_view_calls += 1
+                loading_param = torch.nn.Parameter(param.transpose(1, 2), requires_grad=False)
+                loading_param.__dict__.update(param.__dict__)
+                loading_param.test_loading_view = True
+                return loading_param
+
+        model = torch.nn.Module()
+        model.experts = torch.nn.Module()
+        graph_stable_method = GraphStableMethod()
+        model.experts.quant_method = graph_stable_method
+        model.experts.w13_weight = torch.nn.Parameter(torch.randn(2, 3, 4), requires_grad=False)
+        model.experts.w2_weight = torch.nn.Parameter(torch.randn(2, 4, 3), requires_grad=False)
+        original_w13 = model.experts.w13_weight
+        original_w2 = model.experts.w2_weight
+        model.legacy_experts = torch.nn.Module()
+        model.legacy_experts.w13_weight = torch.nn.Parameter(torch.randn(2, 3, 4), requires_grad=False)
+        model.legacy_experts.w2_weight = torch.nn.Parameter(torch.randn(2, 4, 3), requires_grad=False)
+        legacy_w13 = model.legacy_experts.w13_weight
+        legacy_w2 = model.legacy_experts.w2_weight
+
+        mock_config = MagicMock()
+        mock_config.weight_nz_mode = 0
+        mock_config.enable_sleep_mode_extra_cleanup = False
+        mock_get_config.return_value = mock_config
+        mock_allocator_class.get_instance.return_value = MagicMock()
+
+        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
+            worker = NPUWorker()
+        worker.model_runner = MagicMock(model=model)
+        worker.vllm_config = MagicMock()
+        worker.vllm_config.quant_config = None
+        worker.vllm_config.model_config.enforce_eager = False
+        worker.vllm_config.model_config.hf_text_config.hidden_size = 3
+        worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+        worker._sleep_saved_buffers = {}
+        worker.sleep_wakeup_manager = MagicMock()
+
+        worker.wake_up(tags=["weights"])
+
+        assert model.experts.w13_weight is not original_w13
+        assert model.experts.w2_weight is not original_w2
+        assert tuple(model.experts.w13_weight.shape) == (2, 4, 3)
+        assert tuple(model.experts.w2_weight.shape) == (2, 3, 4)
+        assert model.experts.w13_weight.untyped_storage().data_ptr() == original_w13.untyped_storage().data_ptr()
+        assert model.experts.w2_weight.untyped_storage().data_ptr() == original_w2.untyped_storage().data_ptr()
+        assert model.experts.w13_weight.test_loading_view is True
+        assert model.experts.w2_weight.test_loading_view is True
+        assert model.legacy_experts.w13_weight is not legacy_w13
+        assert model.legacy_experts.w2_weight is not legacy_w2
+        assert tuple(model.legacy_experts.w13_weight.shape) == (2, 4, 3)
+        assert tuple(model.legacy_experts.w2_weight.shape) == (2, 3, 4)
+        assert graph_stable_method.loading_view_calls == 2
+
+        # Reset the Parameters and prove eager uses the identical protocol.
+        model.experts.w13_weight = original_w13
+        model.experts.w2_weight = original_w2
+        graph_stable_method.loading_view_calls = 0
+        worker.vllm_config.model_config.enforce_eager = True
+        worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        worker.wake_up(tags=["weights"])
+        assert model.experts.w13_weight is not original_w13
+        assert model.experts.w2_weight is not original_w2
+        assert tuple(model.experts.w13_weight.shape) == (2, 4, 3)
+        assert tuple(model.experts.w2_weight.shape) == (2, 3, 4)
+        assert model.experts.w13_weight.test_loading_view is True
+        assert model.experts.w2_weight.test_loading_view is True
+        assert graph_stable_method.loading_view_calls == 2
 
     @patch("vllm_ascend.worker.worker.current_platform")
     @patch("vllm_ascend.worker.worker.MemorySnapshot")
@@ -1362,6 +1451,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker.weight_transfer_engine = engine
         worker._weight_update_active = False
         worker._is_checkpoint_format = True
+        worker._weight_update_failure = None
         worker.device = torch.device("cpu")
         worker.model_runner = MagicMock()
         worker.model_runner.model = MagicMock()
@@ -1390,17 +1480,80 @@ class TestNPUWorkerWeightUpdate(TestBase):
         engine.parse_init_info.assert_called_once_with(init_info)
         engine.init_transfer_engine.assert_called_once_with("typed_init")
 
+    def test_prepare_model_for_native_reload_dispatches_capability_once(self):
+        events = []
+        worker = self._make_worker(engine=MagicMock())
+        model = torch.nn.Module()
+        model.layer = torch.nn.Module()
+
+        class NativeReloadMethod:
+            requires_native_layerwise_reload = True
+
+            def prepare_for_native_layerwise_reload(self, layer):
+                events.append(layer)
+                return True
+
+        model.layer.quant_method = NativeReloadMethod()
+
+        prepared = worker.prepare_model_for_native_layerwise_reload(model)
+
+        self.assertEqual(prepared, 1)
+        self.assertEqual(events, [model.layer])
+
+    def test_prepare_model_for_native_reload_rejects_incomplete_capability(self):
+        worker = self._make_worker(engine=MagicMock())
+        model = torch.nn.Module()
+        model.layer = torch.nn.Module()
+        model.layer.quant_method = MagicMock(requires_native_layerwise_reload=True)
+        model.layer.quant_method.prepare_for_native_layerwise_reload = None
+
+        with self.assertRaisesRegex(RuntimeError, "matching vLLM and vLLM-Ascend versions"):
+            worker.prepare_model_for_native_layerwise_reload(model)
+
     @patch("vllm.model_executor.model_loader.reload.initialize_layerwise_reload")
     @patch.dict("os.environ", {"VLLM_ASCEND_ENABLE_NZ": "0"})
     def test_start_weight_update_checkpoint_format(self, mock_init_reload):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
+        events = []
+        worker.prepare_model_for_native_layerwise_reload = MagicMock(
+            side_effect=lambda _model: events.append("prepare")
+        )
+        mock_init_reload.side_effect = lambda _model: events.append("initialize")
 
         worker.start_weight_update(is_checkpoint_format=True)
 
+        self.assertEqual(events, ["prepare", "initialize"])
+        worker.prepare_model_for_native_layerwise_reload.assert_called_once_with(worker.model_runner.model)
         mock_init_reload.assert_called_once_with(worker.model_runner.model)
         self.assertTrue(worker._weight_update_active)
         self.assertTrue(worker._is_checkpoint_format)
+
+    @patch("vllm.model_executor.model_loader.reload.initialize_layerwise_reload")
+    @patch.dict("os.environ", {"VLLM_ASCEND_ENABLE_NZ": "0"})
+    def test_failed_native_start_poison_worker_before_retry(self, mock_init_reload):
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        worker.prepare_model_for_native_layerwise_reload = MagicMock(
+            side_effect=RuntimeError("second layer has mixed layout")
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "second layer has mixed layout"):
+            worker.start_weight_update(is_checkpoint_format=True)
+
+        self.assertFalse(worker._weight_update_active)
+        self.assertIn("second layer has mixed layout", worker._weight_update_failure)
+        mock_init_reload.assert_not_called()
+
+        worker.prepare_model_for_native_layerwise_reload.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
+            worker.start_weight_update(is_checkpoint_format=True)
+        worker.prepare_model_for_native_layerwise_reload.assert_not_called()
+
+        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
+            worker.update_weights({})
+        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
+            worker.finish_weight_update()
 
     @patch("vllm.model_executor.model_loader.reload.initialize_layerwise_reload")
     @patch.dict("os.environ", {"VLLM_ASCEND_ENABLE_NZ": "0"})
