@@ -154,6 +154,10 @@ def test_eager_loading_view_round_trip_is_zero_copy_and_preserves_loader(monkeyp
     layer.w13_weight.weight_loader = _copy_loader
     layer.w2_weight.weight_loader = _copy_loader
     method.process_weights_after_loading(layer)
+    # The replacement contract is deliberately narrow: the loader must follow
+    # the view, while unrelated Parameter-local state must not be inherited.
+    layer.w13_weight.unrelated_mutable_metadata = []
+    layer.w2_weight.unrelated_mutable_metadata = []
 
     runtime_shape_stride = {
         "w13_weight": (layer.w13_weight.shape, layer.w13_weight.stride()),
@@ -165,6 +169,7 @@ def test_eager_loading_view_round_trip_is_zero_copy_and_preserves_loader(monkeyp
         setattr(layer, name, method.make_weight_loading_view(getattr(layer, name)))
         assert getattr(getattr(layer, name), "_ascend_moe_checkpoint_layout_view", False) is True
         assert callable(getattr(layer, name).weight_loader)
+        assert not hasattr(getattr(layer, name), "unrelated_mutable_metadata")
 
     assert method.prepare_for_native_layerwise_reload(layer) is True
     assert method.prepare_for_native_layerwise_reload(layer) is False
@@ -175,6 +180,7 @@ def test_eager_loading_view_round_trip_is_zero_copy_and_preserves_loader(monkeyp
         assert param.untyped_storage().data_ptr() == runtime_storage[name]
         assert not hasattr(param, "_ascend_moe_checkpoint_layout_view")
         assert callable(param.weight_loader)
+        assert not hasattr(param, "unrelated_mutable_metadata")
 
 
 def test_legacy_eager_direct_reload_remains_usable_for_two_updates(monkeypatch):

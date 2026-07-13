@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.layer import (
     FusedMoE,  # noqa: F401
     MoERunner,
 )
+from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -130,18 +131,32 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         Parameter across sleep, and cannot affect a model which did not pass
         through the legacy wake-up path.
         """
-        loading_param = torch.nn.Parameter(param.transpose(1, 2), requires_grad=False)
-        loading_param.__dict__.update(param.__dict__)
+        loading_param = AscendUnquantizedFusedMoEMethod._make_parameter_with_weight_loader(
+            param,
+            param.transpose(1, 2),
+        )
         loading_param._ascend_moe_checkpoint_layout_view = True
         return loading_param
 
     @staticmethod
-    def _make_runtime_parameter(source: torch.nn.Parameter, data: torch.Tensor) -> torch.nn.Parameter:
-        """Wrap processed data without dropping loader/sharding metadata."""
-        runtime_param = torch.nn.Parameter(data, requires_grad=False)
-        runtime_param.__dict__.update(source.__dict__)
-        runtime_param.__dict__.pop("_ascend_moe_checkpoint_layout_view", None)
-        return runtime_param
+    def _make_parameter_with_weight_loader(
+        source: torch.nn.Parameter,
+        data: torch.Tensor,
+    ) -> torch.nn.Parameter:
+        """Wrap ``data`` and preserve only vLLM's documented loader contract.
+
+        vLLM's public ``replace_parameter`` replacement contract explicitly
+        preserves ``weight_loader``.  Copying the complete
+        ``Parameter.__dict__`` would also inherit unrelated or future mutable
+        state whose lifetime may not match the replacement Parameter. Mirror
+        that upstream contract with ``set_weight_attrs`` so a later direct or
+        native reload retains its loader without importing private metadata.
+        """
+        result = torch.nn.Parameter(data, requires_grad=False)
+        weight_loader = getattr(source, "weight_loader", None)
+        if callable(weight_loader):
+            set_weight_attrs(result, {"weight_loader": weight_loader})
+        return result
 
     def prepare_for_native_layerwise_reload(self, layer: torch.nn.Module) -> bool:
         """Undo only the legacy wake-up views before native reload snapshots.
@@ -177,7 +192,10 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
 
         for name in ("w13_weight", "w2_weight"):
             loading_param = getattr(layer, name)
-            runtime_param = self._make_runtime_parameter(loading_param, loading_param.transpose(1, 2))
+            runtime_param = self._make_parameter_with_weight_loader(
+                loading_param,
+                loading_param.transpose(1, 2),
+            )
             if runtime_param.untyped_storage().data_ptr() != loading_param.untyped_storage().data_ptr():
                 raise RuntimeError(
                     f"Preparing {name} for native layerwise reload unexpectedly allocated different storage."
@@ -205,12 +223,10 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             w13_data = self._maybe_pad_weight(layer.w13_weight.data).transpose(1, 2).contiguous()
             w2_data = self._maybe_pad_weight(layer.w2_weight.data).transpose(1, 2).contiguous()
 
-        # Preserve the loader and sharding metadata installed by vLLM.  This is
-        # required by the legacy direct path as well as by a later native reload
-        # canonicalization; a fresh Parameter would otherwise lose attributes
-        # such as ``weight_loader``.
-        layer.w13_weight = self._make_runtime_parameter(checkpoint_w13, w13_data)
-        layer.w2_weight = self._make_runtime_parameter(checkpoint_w2, w2_data)
+        # Preserve the explicit vLLM weight-loader contract. A fresh Parameter
+        # without this attribute would make the next direct/native update fail.
+        layer.w13_weight = self._make_parameter_with_weight_loader(checkpoint_w13, w13_data)
+        layer.w2_weight = self._make_parameter_with_weight_loader(checkpoint_w2, w2_data)
 
         # TODO: Current dispatch_ffn_combine fusion operator ONLY supports NZ format.
         # Therefore, we must cast weights to NZ when fusion is enabled.

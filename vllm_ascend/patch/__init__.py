@@ -1177,16 +1177,17 @@
 # ** 33. File: platform/patch_request_spec_decode_stats.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.sched.scheduler.Scheduler.update_from_output`
-#      `vllm.v1.engine.output_processor.OutputProcessor._update_stats_from_output`
+#      `vllm_ascend.core.recompute_scheduler.RecomputeScheduler.update_from_output`
 #    Why:
 #       vLLM exposes speculative-decoding acceptance only as scheduler-level
 #       aggregate stats. RL consumers such as veRL need per-request counters
 #       after requests pass through an agent loop and TransferQueue.
 #    How:
-#       Mirror the scheduler's draft/accepted accounting, carry the counters
-#       through a private EngineCoreOutput KV metadata key, then consume that
-#       key into RequestStateStats before RequestOutput is created. Existing KV
-#       metadata is preserved.
+#       Wrap the two concrete scheduler implementations selected by Ascend,
+#       accumulate counters on each scheduler instance, and carry cumulative
+#       totals through a reserved EngineCoreOutput KV metadata key. RequestOutput
+#       already preserves that metadata, so OutputProcessor is not patched and
+#       existing KV metadata is retained.
 #    Related PR (if no, explain why):
 #       No. vLLM does not currently expose a public per-request spec stats API.
 #    Future Plan:

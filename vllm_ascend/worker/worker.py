@@ -151,9 +151,10 @@ class NPUWorker(WorkerBase):
         self.weight_transfer_engine = None
         self._weight_update_active = False
         self._is_checkpoint_format = True
-        # A failed native start can leave some layers rebound to runtime views
-        # while others are already on meta/checkpoint parameters.  Such a
-        # worker has no safe rollback path and must never accept another update.
+        # A failed native lifecycle phase can leave only part of the model in
+        # runtime layout, meta/checkpoint layout, or loaded with new weights.
+        # Such a worker has no safe rollback path and must never accept another
+        # update.
         # Keep the failure on the worker instance (rather than module-global
         # state) so it follows the exact model whose lifecycle was interrupted.
         self._weight_update_failure: str | None = None
@@ -317,14 +318,26 @@ class NPUWorker(WorkerBase):
             )
 
     def _check_weight_update_usable(self) -> None:
-        """Reject reuse after a partially started native weight update."""
+        """Reject reuse after a weight update may have mutated the model."""
         failure = getattr(self, "_weight_update_failure", None)
         if failure is not None:
             raise RuntimeError(
                 "This worker cannot perform another weight-update operation because "
-                f"a previous native start may have partially mutated the model: {failure}. "
+                f"a previous update may have partially mutated the model: {failure}. "
                 "Recreate the worker first."
             )
+
+    def _record_weight_update_failure(self, phase: str, error: Exception) -> None:
+        """Permanently mark this worker unusable after a mutating phase fails.
+
+        Native layerwise reload has no general rollback operation.  The prepare,
+        initialize, receive, device-synchronize, and finalize phases can each
+        mutate only a prefix of the model before raising.  Preserve the first
+        failure on the worker instance so every later lifecycle entry point
+        fails closed against the exact model that may now be inconsistent.
+        """
+        if getattr(self, "_weight_update_failure", None) is None:
+            self._weight_update_failure = f"{phase} failed with {type(error).__name__}: {error}"
 
     def prepare_model_for_native_layerwise_reload(self, model: nn.Module) -> int:
         """Canonicalize backend runtime views before vLLM snapshots them.
@@ -362,8 +375,8 @@ class NPUWorker(WorkerBase):
 
     def start_weight_update(self, is_checkpoint_format: bool = True) -> None:
         """Begin a new weight update; prepares the model for layerwise reload."""
-        self._check_weight_transfer_engine()
         self._check_weight_update_usable()
+        self._check_weight_transfer_engine()
 
         if self._weight_update_active:
             raise RuntimeError(
@@ -385,7 +398,7 @@ class NPUWorker(WorkerBase):
                     self.prepare_model_for_native_layerwise_reload(model)
                     initialize_layerwise_reload(model)
             except Exception as error:
-                self._weight_update_failure = f"{type(error).__name__}: {error}"
+                self._record_weight_update_failure("start", error)
                 raise
 
         self._is_checkpoint_format = is_checkpoint_format
@@ -393,44 +406,54 @@ class NPUWorker(WorkerBase):
 
     def update_weights(self, update_info: dict) -> None:
         """Receive a chunk of weights from the trainer and load them in place."""
-        self._check_weight_transfer_engine()
         self._check_weight_update_usable()
+        self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
-
-        typed_update_info = self.weight_transfer_engine.parse_update_info(update_info)
-        model = self.model_runner.model
 
         # state machine driven by start/finish.
         if not self._weight_update_active:
             raise RuntimeError("start_weight_update must be called before update_weights.")
 
-        with torch.device(self.device):
-            if self._is_checkpoint_format:
-                self.weight_transfer_engine.receive_weights(
-                    typed_update_info,
-                    load_weights=model.load_weights,
-                )
-            else:
+        # Parsing only validates/normalizes transport metadata and cannot mutate
+        # model parameters.  Keep it outside the fail-stop region so malformed
+        # input does not unnecessarily require worker recreation.
+        typed_update_info = self.weight_transfer_engine.parse_update_info(update_info)
+        model = self.model_runner.model
 
-                def load_weights_direct(weights: list[tuple[str, torch.Tensor]]) -> None:
-                    with torch.no_grad():
-                        for name, weight in weights:
-                            param = model.get_parameter(name)
-                            param.copy_(weight)
+        phase = "receive"
+        try:
+            with torch.device(self.device):
+                if self._is_checkpoint_format:
+                    self.weight_transfer_engine.receive_weights(
+                        typed_update_info,
+                        load_weights=model.load_weights,
+                    )
+                else:
 
-                self.weight_transfer_engine.receive_weights(
-                    typed_update_info,
-                    load_weights=load_weights_direct,
-                )
+                    def load_weights_direct(weights: list[tuple[str, torch.Tensor]]) -> None:
+                        with torch.no_grad():
+                            for name, weight in weights:
+                                param = model.get_parameter(name)
+                                param.copy_(weight)
 
-        # HCCL broadcast / packed paths are asynchronous.
-        # Sync so the next step uses the new weights.
-        torch.npu.synchronize()
+                    self.weight_transfer_engine.receive_weights(
+                        typed_update_info,
+                        load_weights=load_weights_direct,
+                    )
+
+            # HCCL broadcast / packed paths are asynchronous.  A synchronize
+            # failure means writes may already have reached only part of the
+            # model, so it has the same fail-stop requirement as receive.
+            phase = "synchronize"
+            torch.npu.synchronize()
+        except Exception as error:
+            self._record_weight_update_failure(phase, error)
+            raise
 
     def finish_weight_update(self) -> None:
         """Finish the current weight update; runs layerwise postprocessing."""
-        self._check_weight_transfer_engine()
         self._check_weight_update_usable()
+        self._check_weight_transfer_engine()
 
         if not self._weight_update_active:
             raise RuntimeError("start_weight_update must be called before finish_weight_update.")
@@ -439,8 +462,12 @@ class NPUWorker(WorkerBase):
             from vllm.model_executor.model_loader.reload import finalize_layerwise_reload
 
             model = self.model_runner.model
-            with torch.device(self.device):
-                finalize_layerwise_reload(model, self.model_config)
+            try:
+                with torch.device(self.device):
+                    finalize_layerwise_reload(model, self.model_config)
+            except Exception as error:
+                self._record_weight_update_failure("finalize", error)
+                raise
 
         self._weight_update_active = False
         self._is_checkpoint_format = True

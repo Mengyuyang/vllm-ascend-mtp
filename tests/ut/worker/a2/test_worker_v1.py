@@ -272,7 +272,6 @@ class TestNPUWorker(TestBase):
             def make_weight_loading_view(self, param):
                 self.loading_view_calls += 1
                 loading_param = torch.nn.Parameter(param.transpose(1, 2), requires_grad=False)
-                loading_param.__dict__.update(param.__dict__)
                 loading_param.test_loading_view = True
                 return loading_param
 
@@ -1458,6 +1457,18 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker.model_config = MagicMock()
         return worker
 
+    def _assert_weight_update_operations_rejected(self, worker):
+        """Every lifecycle entry point must fail after a mutating failure."""
+        # The poisoned-model error must take precedence even if transport
+        # teardown has already removed the engine.
+        worker.weight_transfer_engine = None
+        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
+            worker.start_weight_update(is_checkpoint_format=True)
+        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
+            worker.update_weights({})
+        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
+            worker.finish_weight_update()
+
     def test_check_engine_raises_when_unconfigured(self):
         worker = self._make_worker(engine=None)
         with self.assertRaises(RuntimeError):
@@ -1542,18 +1553,34 @@ class TestNPUWorkerWeightUpdate(TestBase):
             worker.start_weight_update(is_checkpoint_format=True)
 
         self.assertFalse(worker._weight_update_active)
-        self.assertIn("second layer has mixed layout", worker._weight_update_failure)
+        self.assertEqual(
+            worker._weight_update_failure,
+            "start failed with RuntimeError: second layer has mixed layout",
+        )
         mock_init_reload.assert_not_called()
 
         worker.prepare_model_for_native_layerwise_reload.reset_mock()
-        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
-            worker.start_weight_update(is_checkpoint_format=True)
+        self._assert_weight_update_operations_rejected(worker)
         worker.prepare_model_for_native_layerwise_reload.assert_not_called()
 
-        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
-            worker.update_weights({})
-        with self.assertRaisesRegex(RuntimeError, "Recreate the worker first"):
-            worker.finish_weight_update()
+    @patch("vllm.model_executor.model_loader.reload.initialize_layerwise_reload")
+    @patch.dict("os.environ", {"VLLM_ASCEND_ENABLE_NZ": "0"})
+    def test_failed_native_initialize_poison_worker_before_retry(self, mock_init_reload):
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        worker.prepare_model_for_native_layerwise_reload = MagicMock(return_value=1)
+        mock_init_reload.side_effect = RuntimeError("meta replacement stopped halfway")
+
+        with self.assertRaisesRegex(RuntimeError, "meta replacement stopped halfway"):
+            worker.start_weight_update(is_checkpoint_format=True)
+
+        self.assertFalse(worker._weight_update_active)
+        self.assertEqual(
+            worker._weight_update_failure,
+            "start failed with RuntimeError: meta replacement stopped halfway",
+        )
+        self._assert_weight_update_operations_rejected(worker)
+        mock_init_reload.assert_called_once_with(worker.model_runner.model)
 
     @patch("vllm.model_executor.model_loader.reload.initialize_layerwise_reload")
     @patch.dict("os.environ", {"VLLM_ASCEND_ENABLE_NZ": "0"})
@@ -1614,6 +1641,58 @@ class TestNPUWorkerWeightUpdate(TestBase):
         mock_init_reload.assert_not_called()
         mock_finalize_reload.assert_not_called()
 
+    def test_update_info_parse_failure_does_not_poison_worker(self):
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        worker._weight_update_active = True
+        engine.parse_update_info.side_effect = ValueError("malformed metadata")
+
+        with self.assertRaisesRegex(ValueError, "malformed metadata"):
+            worker.update_weights({"bad": "metadata"})
+
+        self.assertIsNone(worker._weight_update_failure)
+        engine.receive_weights.assert_not_called()
+
+    @patch("torch.npu.synchronize", create=True)
+    def test_failed_receive_poison_worker_before_retry(self, mock_sync):
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        worker._weight_update_active = True
+        worker._is_checkpoint_format = True
+        engine.parse_update_info.return_value = "typed_update"
+        engine.receive_weights.side_effect = RuntimeError("second bucket failed")
+
+        with self.assertRaisesRegex(RuntimeError, "second bucket failed"):
+            worker.update_weights({"foo": "bar"})
+
+        self.assertEqual(
+            worker._weight_update_failure,
+            "receive failed with RuntimeError: second bucket failed",
+        )
+        mock_sync.assert_not_called()
+        self._assert_weight_update_operations_rejected(worker)
+        engine.receive_weights.assert_called_once()
+
+    @patch("torch.npu.synchronize", create=True)
+    def test_failed_synchronize_poison_worker_before_retry(self, mock_sync):
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        worker._weight_update_active = True
+        worker._is_checkpoint_format = True
+        engine.parse_update_info.return_value = "typed_update"
+        mock_sync.side_effect = RuntimeError("device stream failed")
+
+        with self.assertRaisesRegex(RuntimeError, "device stream failed"):
+            worker.update_weights({"foo": "bar"})
+
+        engine.receive_weights.assert_called_once()
+        self.assertEqual(
+            worker._weight_update_failure,
+            "synchronize failed with RuntimeError: device stream failed",
+        )
+        self._assert_weight_update_operations_rejected(worker)
+        mock_sync.assert_called_once()
+
     @patch("torch.npu.synchronize", create=True)
     @patch.dict("os.environ", {"VLLM_ASCEND_ENABLE_NZ": "0"})
     def test_update_weights_kernel_format(self, mock_sync):
@@ -1649,6 +1728,25 @@ class TestNPUWorkerWeightUpdate(TestBase):
         mock_finalize_reload.assert_called_once_with(worker.model_runner.model, worker.model_config)
         self.assertFalse(worker._weight_update_active)
         self.assertTrue(worker._is_checkpoint_format)
+
+    @patch("vllm.model_executor.model_loader.reload.finalize_layerwise_reload")
+    def test_failed_finalize_poison_worker_before_retry(self, mock_finalize_reload):
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        worker._weight_update_active = True
+        worker._is_checkpoint_format = True
+        mock_finalize_reload.side_effect = RuntimeError("postprocess stopped halfway")
+
+        with self.assertRaisesRegex(RuntimeError, "postprocess stopped halfway"):
+            worker.finish_weight_update()
+
+        self.assertTrue(worker._weight_update_active)
+        self.assertEqual(
+            worker._weight_update_failure,
+            "finalize failed with RuntimeError: postprocess stopped halfway",
+        )
+        self._assert_weight_update_operations_rejected(worker)
+        mock_finalize_reload.assert_called_once_with(worker.model_runner.model, worker.model_config)
 
     def test_finish_without_start_raises(self):
         engine = MagicMock()

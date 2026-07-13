@@ -13,60 +13,69 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Expose vLLM's speculative-decoding counters on each RequestOutput.
+"""Expose cumulative speculative-decoding counters on each request output.
 
-The scheduler already computes draft and accepted token counts per request,
-but upstream vLLM only exports their batch aggregate through SchedulerStats.
-veRL needs the per-request counters to aggregate rollout acceptance after the
-responses pass through its agent loop and TransferQueue.
+vLLM 0.23 exposes speculative-decoding counters only through batch-level
+``SchedulerStats``.  Rollout frameworks need the counters per request because
+one rollout batch can be reordered or padded after generation.
 
-Until vLLM provides a public per-request field, this compatibility patch uses
-a private key in ``EngineCoreOutput.kv_transfer_params`` as an internal
-transport channel.  The output-processor wrapper consumes and removes that key
-before RequestOutput is created, so real KV-transfer parameters are preserved
-and the private payload never becomes user-facing output.
+There is no public per-request metrics hook in the supported vLLM API.  This
+compatibility patch therefore wraps the two scheduler implementations that
+vLLM Ascend can select and stores a reserved payload in
+``EngineCoreOutput.kv_transfer_params``.  ``RequestOutput`` already transports
+that dictionary unchanged, so no output-processor implementation detail needs
+to be patched.
+
+Counters are accumulated on each scheduler instance.  Consequently the last
+``RequestOutput`` contains totals for the whole request even when the frontend
+suppresses intermediate outputs (for example, ``FINAL_ONLY`` output mode).
+The state is removed as soon as the corresponding request finishes.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import wraps
-from types import SimpleNamespace
+from typing import cast
 
-from vllm.logger import init_logger
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.outputs import ModelRunnerOutput
 
-logger = init_logger(__name__)
 
-_SPEC_DECODE_KV_KEY = "__ascend_request_spec_decode_stats__"
+def _collect_request_spec_stats(
+    scheduler: Scheduler,
+    scheduler_output: SchedulerOutput,
+    model_runner_output: ModelRunnerOutput,
+) -> dict[str, tuple[int, int, int]]:
+    """Return this scheduler step's counters, keyed by request ID.
 
-
-def _collect_request_spec_stats(scheduler, scheduler_output, model_runner_output):
-    """Mirror Scheduler's acceptance accounting at per-request granularity."""
+    The calculation mirrors ``Scheduler.update_from_output`` and
+    ``Scheduler.make_spec_decoding_stats`` in the supported vLLM release.  In
+    particular, structured-output draft tokens rejected before verification
+    are removed from the draft-token denominator.
+    """
 
     if int(getattr(scheduler, "num_spec_tokens", 0)) <= 0:
         return {}
 
-    # Initialize every request to explicit zero counters.  A short request may
-    # finish without ever entering a speculative verify step; it still needs a
-    # complete metric record so downstream code can distinguish "no verify"
-    # from "the backend failed to provide metrics".
-    req_ids = getattr(model_runner_output, "req_ids", ()) or ()
-    request_spec_stats = {req_id: (0, 0, 0) for req_id in req_ids}
-
     scheduled_spec_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
     if not scheduled_spec_tokens:
-        return request_spec_stats
+        return {}
 
     sampled_token_ids = getattr(model_runner_output, "sampled_token_ids", None)
     req_id_to_index = getattr(model_runner_output, "req_id_to_index", None) or {}
     invalid_spec_tokens = getattr(scheduler_output, "num_invalid_spec_tokens", None) or {}
     num_scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
-    num_sampled = int(getattr(scheduler, "num_sampled_tokens_per_step", 1))
+    num_sampled_tokens = int(getattr(scheduler, "num_sampled_tokens_per_step", 1))
+    request_spec_stats: dict[str, tuple[int, int, int]] = {}
 
     for req_id, draft_token_ids in scheduled_spec_tokens.items():
-        # PP batch-queue scheduling can leave zero-token placeholder entries in
-        # the outer SchedulerOutput.  patch_pp_mtp filters them inside its own
-        # update_from_output wrapper, but this metrics wrapper is intentionally
-        # robust to wrapper order and must not count a placeholder as a verify.
+        # PP batch queues may leave zero-token placeholders in the outer
+        # SchedulerOutput.  patch_pp_mtp removes them before the original
+        # scheduler method runs; filter them here as well so wrapper order does
+        # not change the accounting.
         if not draft_token_ids or int(num_scheduled_tokens.get(req_id, 0)) <= 0:
             continue
 
@@ -75,20 +84,17 @@ def _collect_request_spec_stats(scheduler, scheduler_output, model_runner_output
             continue
 
         generated_token_ids = sampled_token_ids[req_index]
-        # Keep the same condition as Scheduler.update_from_output(): a normal
-        # speculative step is counted only after tokens were generated, while
-        # diffusion-style zero-sampled-token paths are also valid.
-        if len(generated_token_ids) == 0 and num_sampled != 0:
+        # This is the same eligibility rule used by Scheduler: a normal
+        # speculative step must generate tokens.  Zero-sample proposer modes
+        # are also valid and explicitly advertise that through the scheduler.
+        if len(generated_token_ids) == 0 and num_sampled_tokens != 0:
             continue
 
-        # Scheduler.make_spec_decoding_stats removes invalid structured-output
-        # draft tokens from the denominator.  The original experiment patch
-        # omitted this adjustment and could under-report acceptance.
         num_draft_tokens = max(
             len(draft_token_ids) - int(invalid_spec_tokens.get(req_id, 0)),
             0,
         )
-        num_accepted_tokens = max(len(generated_token_ids) - num_sampled, 0)
+        num_accepted_tokens = max(len(generated_token_ids) - num_sampled_tokens, 0)
         request_spec_stats[req_id] = (
             num_draft_tokens,
             num_accepted_tokens,
@@ -98,111 +104,98 @@ def _collect_request_spec_stats(scheduler, scheduler_output, model_runner_output
     return request_spec_stats
 
 
-def _attach_request_spec_stats(engine_core_outputs, request_spec_stats) -> None:
-    """Attach one internal payload without overwriting real KV metadata."""
+def _accumulate_and_attach_request_spec_stats(
+    scheduler: Scheduler,
+    engine_core_outputs: dict[int, EngineCoreOutputs],
+    step_stats: dict[str, tuple[int, int, int]],
+) -> None:
+    """Accumulate request counters and attach cumulative totals to outputs."""
 
-    if not request_spec_stats:
-        return
+    # Both names are intentionally local rather than module-level business
+    # globals.  The counter mapping belongs to a concrete Scheduler instance,
+    # and the transport key is only an internal compatibility protocol between
+    # the scheduler output and its direct consumer.
+    state_attribute = "_vllm_ascend_request_spec_decode_totals"
+    transport_key = "__vllm_ascend_request_spec_decode_stats__"
 
+    totals = cast(
+        dict[str, tuple[int, int, int]] | None,
+        getattr(scheduler, state_attribute, None),
+    )
+    if totals is None:
+        totals = {}
+        setattr(scheduler, state_attribute, totals)
+
+    for req_id, counters in step_stats.items():
+        previous = totals.get(req_id, (0, 0, 0))
+        totals[req_id] = (
+            previous[0] + counters[0],
+            previous[1] + counters[1],
+            previous[2] + counters[2],
+        )
+
+    finished_request_ids: set[str] = set()
     for client_outputs in engine_core_outputs.values():
+        finished_request_ids.update(getattr(client_outputs, "finished_requests", None) or ())
         for output in getattr(client_outputs, "outputs", ()) or ():
-            payload = request_spec_stats.get(output.request_id)
-            if payload is None:
-                continue
-
+            payload = totals.get(output.request_id, (0, 0, 0))
             kv_transfer_params = output.kv_transfer_params
             if kv_transfer_params is None:
                 kv_transfer_params = {}
                 output.kv_transfer_params = kv_transfer_params
-            kv_transfer_params[_SPEC_DECODE_KV_KEY] = payload
+            kv_transfer_params[transport_key] = payload
+
+            if getattr(output, "finished", False):
+                finished_request_ids.add(output.request_id)
+
+    for req_id in finished_request_ids:
+        totals.pop(req_id, None)
 
 
-def _consume_request_spec_stats(req_state, engine_core_output) -> None:
-    """Accumulate and remove the internal payload before user output."""
+def _patch_scheduler_class(scheduler_cls: type[Scheduler]) -> None:
+    """Patch one concrete scheduler class, once.
 
-    kv_transfer_params = getattr(engine_core_output, "kv_transfer_params", None)
-    if not isinstance(kv_transfer_params, dict):
+    ``__dict__`` is used deliberately: an inherited method is already covered
+    by the base ``Scheduler`` wrapper, while a concrete override (notably
+    ``RecomputeScheduler``) must receive its own wrapper.
+    """
+
+    original_attribute = scheduler_cls.__dict__.get("update_from_output")
+    if not callable(original_attribute):
         return
-
-    if _SPEC_DECODE_KV_KEY not in kv_transfer_params:
-        return
-
-    payload = kv_transfer_params.pop(_SPEC_DECODE_KV_KEY)
-    if not kv_transfer_params:
-        engine_core_output.kv_transfer_params = None
-    if payload is None:
-        return
-
-    req_stats = getattr(req_state, "stats", None)
-    if req_stats is None:
-        # Request metrics are intentionally absent when log_stats is disabled.
-        return
-
-    try:
-        num_draft_tokens, num_accepted_tokens, num_verify_steps = payload
-    except (TypeError, ValueError):
-        logger.warning("Ignore malformed Ascend spec-decode stats payload: %r", payload)
-        return
-
-    spec_stats = getattr(req_stats, "request_spec_decode_stats", None)
-    if spec_stats is None:
-        spec_stats = SimpleNamespace(
-            num_draft_tokens=0,
-            num_accepted_tokens=0,
-            num_verify_steps=0,
-        )
-        req_stats.request_spec_decode_stats = spec_stats
-
-    spec_stats.num_draft_tokens += int(num_draft_tokens)
-    spec_stats.num_accepted_tokens += int(num_accepted_tokens)
-    spec_stats.num_verify_steps += int(num_verify_steps)
-
-
-def _patch_scheduler_update_from_output() -> None:
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    original = Scheduler.update_from_output
-    if getattr(original, "_ascend_request_spec_decode_stats_patched", False):
+    original = cast(
+        Callable[[Scheduler, SchedulerOutput, ModelRunnerOutput], dict[int, EngineCoreOutputs]],
+        original_attribute,
+    )
+    if getattr(original, "_vllm_ascend_request_spec_stats_patched", False):
         return
 
     @wraps(original)
-    def update_from_output_with_request_spec_stats(self, scheduler_output, model_runner_output):
-        request_spec_stats = _collect_request_spec_stats(self, scheduler_output, model_runner_output)
+    def update_from_output_with_request_spec_stats(
+        self: Scheduler,
+        scheduler_output: SchedulerOutput,
+        model_runner_output: ModelRunnerOutput,
+    ) -> dict[int, EngineCoreOutputs]:
+        step_stats = _collect_request_spec_stats(self, scheduler_output, model_runner_output)
         engine_core_outputs = original(self, scheduler_output, model_runner_output)
-        _attach_request_spec_stats(engine_core_outputs, request_spec_stats)
+        if int(getattr(self, "num_spec_tokens", 0)) > 0:
+            _accumulate_and_attach_request_spec_stats(self, engine_core_outputs, step_stats)
         return engine_core_outputs
 
-    update_from_output_with_request_spec_stats._ascend_request_spec_decode_stats_patched = True
-    Scheduler.update_from_output = update_from_output_with_request_spec_stats
+    update_from_output_with_request_spec_stats._vllm_ascend_request_spec_stats_patched = True
+    scheduler_cls.update_from_output = update_from_output_with_request_spec_stats
 
 
-def _patch_output_processor_update_stats() -> None:
-    from vllm.v1.engine.output_processor import OutputProcessor
+def _apply_patch() -> None:
+    # Import the upstream scheduler first.  RecomputeScheduler is imported
+    # explicitly because it has its own update_from_output implementation and
+    # therefore does not execute the base-class wrapper.  AsyncRecomputeScheduler
+    # inherits that override, while SchedulerDynamicBatch inherits the base
+    # Scheduler method, so these two targets cover all Ascend scheduler choices.
+    from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
 
-    original = OutputProcessor._update_stats_from_output
-    if getattr(original, "_ascend_request_spec_decode_stats_patched", False):
-        return
-
-    @wraps(original)
-    def update_stats_from_output_with_request_spec_stats(
-        self,
-        req_state,
-        engine_core_output,
-        engine_core_timestamp,
-        iteration_stats,
-    ):
-        original(
-            self,
-            req_state,
-            engine_core_output,
-            engine_core_timestamp,
-            iteration_stats,
-        )
-        _consume_request_spec_stats(req_state, engine_core_output)
-
-    update_stats_from_output_with_request_spec_stats._ascend_request_spec_decode_stats_patched = True
-    OutputProcessor._update_stats_from_output = update_stats_from_output_with_request_spec_stats
+    _patch_scheduler_class(Scheduler)
+    _patch_scheduler_class(RecomputeScheduler)
 
 
-_patch_scheduler_update_from_output()
-_patch_output_processor_update_stats()
+_apply_patch()
