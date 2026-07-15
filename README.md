@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> This is a public Qwen3.5-35B-A3B MTP Ascend trial snapshot, not an official vLLM-Ascend release.
+> Use it together with `Mengyuyang/verl-mtp`.
+> See the [中文环境版本与试用说明](MTP_TRIAL_GUIDE_ZH.md) before installation.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm-ascend/main/docs/source/logos/vllm-ascend-logo-text-dark.png">
